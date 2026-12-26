@@ -13,8 +13,8 @@ android {
         applicationId = "com.vis.expressivekeyboard"
         minSdk = 26
         targetSdk = 36
-        versionCode = 8
-        versionName = "1.3.0"
+        versionCode = 9
+        versionName = "1.4.0"
         buildConfigField("String", "UPDATE_REPO", "\"visiuun/expressive-keyboard\"")
     }
 
@@ -90,4 +90,5 @@ dependencies {
     implementation("com.materialkolor:material-kolor:5.0.1")
     implementation("com.google.ai.edge.litertlm:litertlm-android:0.19.0")
     implementation(files("libs/sherpa-onnx-2.0.1.aar"))
+    testImplementation("junit:junit:4.13.2")
 }

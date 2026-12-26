@@ -21,11 +21,16 @@ import com.vis.expressivekeyboard.ai.AiEngine
 import com.vis.expressivekeyboard.ai.AiTask
 import com.vis.expressivekeyboard.data.ClipboardStore
 import com.vis.expressivekeyboard.data.Prefs
+import com.vis.expressivekeyboard.data.AdaptiveKeys
+import com.vis.expressivekeyboard.engine.CorrectionTracker
 import com.vis.expressivekeyboard.engine.Ctx
 import com.vis.expressivekeyboard.engine.Dictionary
 import com.vis.expressivekeyboard.engine.EmojiData
 import com.vis.expressivekeyboard.engine.SuggestResult
+import com.vis.expressivekeyboard.engine.Tap
+import com.vis.expressivekeyboard.engine.TextWindow
 import com.vis.expressivekeyboard.engine.UserDictionary
+import com.vis.expressivekeyboard.engine.WordRecord
 import com.vis.expressivekeyboard.settings.SettingsActivity
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -89,6 +94,7 @@ class KeyboardController(private val ime: ExpressiveIME) {
     private var autocorrectAllowed = true
     private val composing = StringBuilder()
     private var compStart = 0
+    private var regionRestored = false
     private var cursor = 0
     private var selStart = 0
     private var selEnd = 0
@@ -126,6 +132,9 @@ class KeyboardController(private val ime: ExpressiveIME) {
     // ------------------------------------------------------------------ lifecycle
 
     fun onStartInputView(info: EditorInfo, restarting: Boolean) {
+        leaveWord()
+        // apps may restart input while the user is still editing; an emptied field means the message was sent
+        if (!restarting || textBefore(1).isEmpty()) endEpisode()
         val cls = info.inputType and InputType.TYPE_MASK_CLASS
         val variation = info.inputType and InputType.TYPE_MASK_VARIATION
         val flags = info.inputType and InputType.TYPE_MASK_FLAGS
@@ -150,6 +159,8 @@ class KeyboardController(private val ime: ExpressiveIME) {
         val noSuggest = flags and InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS != 0
         suggestionsAllowed = cls == InputType.TYPE_CLASS_TEXT && field != FieldKind.PASSWORD &&
             variation != InputType.TYPE_TEXT_VARIATION_FILTER
+        learningAllowed = suggestionsAllowed && field == FieldKind.TEXT &&
+            info.imeOptions and EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING == 0
         autocorrectAllowed = suggestionsAllowed && field == FieldKind.TEXT && !noSuggest &&
             variation != InputType.TYPE_TEXT_VARIATION_PERSON_NAME &&
             variation != InputType.TYPE_TEXT_VARIATION_POSTAL_ADDRESS
@@ -188,6 +199,8 @@ class KeyboardController(private val ime: ExpressiveIME) {
         if (com.vis.expressivekeyboard.voice.VoiceEngine.isListening) stopVoice()
         if (panel == Panel.VOICE) panel = Panel.KEYS
         com.vis.expressivekeyboard.voice.VoiceEngine.scheduleUnload()
+        leaveWord()
+        endEpisode()
         if (composing.isNotEmpty()) {
             ic?.finishComposingText()
             composing.clear(); composingText = ""
@@ -202,6 +215,7 @@ class KeyboardController(private val ime: ExpressiveIME) {
             if (!editorIsAt(newSS, newSE)) return // stale; wait for the notification that matches the editor
             resync = false
             cursor = newSS
+            if (corrections.isOpen) corrections.update(window()) // our own delete has arrived
             if (composing.isEmpty()) {
                 afterExternalMove(newSS, newSE)
             }
@@ -227,9 +241,17 @@ class KeyboardController(private val ime: ExpressiveIME) {
             // echo of our own typing: cursor sits at the end of our composing region
             val echo = newSS == newSE && candS == compStart && newSS == candE && newSS in compStart..expectedEnd
             if (echo) return
+            if (newSS == newSE && newSS == cursor && newSS == expectedEnd && candS < 0) {
+                // the cursor hasn't moved, only the composing region is reported gone: usually a late echo of the
+                // previous word being finished. Mark the word again, once, in case the editor really dropped it.
+                if (!regionRestored) { regionRestored = true; ic?.setComposingRegion(compStart, expectedEnd) }
+                return
+            }
             // anything else is either a late echo of an older edit or a real move: ask the editor
             if (!editorIsAt(newSS, newSE)) return
             // the user moved the cursor (or the editor dropped the composition)
+            leaveWord()
+            endEpisode()
             cursor = newSS
             composing.clear(); composingText = ""
             composingFromGesture = false
@@ -242,6 +264,7 @@ class KeyboardController(private val ime: ExpressiveIME) {
         if (newSS == newSE && newSS == cursor) return
         // a stale notification for an older edit of ours is ignored; a real tap is handled
         if (!editorIsAt(newSS, newSE)) return
+        endEpisode()
         cursor = newSS
         lastCorrection = null
         lastAutoSpace = false
@@ -264,6 +287,8 @@ class KeyboardController(private val ime: ExpressiveIME) {
     }
 
     private fun afterExternalMove(newSS: Int, newSE: Int) {
+        // typing here may change a word that is already there
+        insideText = newSS == newSE
         if (newSS == newSE && suggestionsAllowed && Prefs.suggestions.value) {
             val conn = ic
             val before = conn?.getTextBeforeCursor(48, 0)?.toString() ?: ""
@@ -271,14 +296,86 @@ class KeyboardController(private val ime: ExpressiveIME) {
             if (before.isNotEmpty() && before.last().isLetter() && (after.isEmpty() || !after[0].isLetterOrDigit())) {
                 val word = Regex("[\\p{L}']+$").find(before)?.value?.trimStart('\'')
                 if (word != null && word.length in 1..40 && conn != null) {
+                    startWord()
                     compStart = newSS - word.length
                     conn.setComposingRegion(compStart, newSS)
                     composing.append(word); composingText = word
+                    adoptWord(word)
                 }
             }
         }
         updateShift()
         refreshSuggestions()
+    }
+
+    // ------------------------------------------------------------------ learning from corrections
+
+    private val corrections = CorrectionTracker(object : CorrectionTracker.Sink {
+        override fun isWord(word: String) = Dictionary.ready && Dictionary.isValid(word)
+        override fun isDictionaryWord(word: String) = Dictionary.isDictionaryWord(word)
+        override fun onTapFix(tap: Tap, intended: Char) = AdaptiveKeys.learn(tap, intended)
+        override fun onWordFix(typed: String, meant: String) { if (Prefs.learnWords.value) UserDictionary.learnFix(typed, meant) }
+        override fun onAutoRejected(typed: String, auto: String) { if (Prefs.learnWords.value) UserDictionary.rejectFix(typed, auto) }
+        override fun onTypoRemoved(word: String) { if (Prefs.learnWords.value) UserDictionary.unlearnWord(word) }
+    })
+    private var learningAllowed = false
+    private val learning get() = learningAllowed && (Prefs.learnWords.value || Prefs.adaptiveKeys.value)
+    /** The tap behind each letter of [composing] (null: not a plain tap). */
+    private val composingTaps = ArrayList<Tap?>()
+    /** False while [composing] is an existing word the cursor was put on and nothing was changed. */
+    private var composingTouched = false
+    /** A run of deletes is one edit: the text is remembered once, before the first of them. */
+    private var deleting = false
+    private var insideText = false
+
+    private fun liveRecord(): WordRecord {
+        val t = composing.toString()
+        return WordRecord(t, t, if (composingTaps.size == t.length) composingTaps.toList() else emptyList(), composingFromGesture)
+    }
+
+    private fun window() = TextWindow(
+        textBefore(CorrectionTracker.WINDOW_BEFORE),
+        if (selStart != selEnd) ic?.getSelectedText(0)?.toString() ?: "" else "",
+        ic?.getTextAfterCursor(CorrectionTracker.WINDOW_AFTER, 0)?.toString() ?: "",
+        if (composing.isNotEmpty() && composingTouched && !voiceComposing) liveRecord() else null,
+    )
+
+    private fun beforeDelete() {
+        if (!learning || deleting) return
+        deleting = true
+        corrections.beforeEdit(window())
+    }
+
+    /** Typing over a selection or inside existing text changes words without a delete. */
+    private fun beforeInsert() {
+        if (learning && !deleting && (insideText || selStart != selEnd)) corrections.beforeEdit(window())
+        insideText = false
+        deleting = false
+    }
+
+    private fun rememberWord(final: String) {
+        if (!learning || composing.isEmpty() || voiceComposing) return
+        val rec = liveRecord()
+        if (!composingTouched && final == rec.typed) return // just passing by: what we know about it still holds
+        corrections.remember(WordRecord(rec.typed, final, rec.taps, rec.gesture))
+    }
+
+    /** The word being typed stays in the text as it is (cursor moved, message sent, keyboard closed). */
+    private fun leaveWord() = rememberWord(composing.toString())
+
+    /** [composing] becomes a word that was typed before: take its taps back. */
+    private fun adoptWord(word: String, committed: String = word) {
+        composingTaps.clear()
+        composingTouched = false
+        corrections.find(committed)?.takeIf { it.typed.equals(word, ignoreCase = true) }?.let { composingTaps += it.taps }
+    }
+
+    private fun wordFinished() { if (corrections.isOpen) corrections.wordFinished(window()) }
+
+    private fun endEpisode() {
+        corrections.finish()
+        deleting = false
+        insideText = false
     }
 
     // ------------------------------------------------------------------ edit primitives (keep the cursor model in sync)
@@ -288,9 +385,14 @@ class KeyboardController(private val ime: ExpressiveIME) {
         while (recentCursors.size > 24) recentCursors.removeFirst()
     }
 
+    /** Call before the first letter goes into [composing]: the word starts at the cursor. */
+    private fun startWord() {
+        compStart = cursor
+        regionRestored = false
+    }
+
     private fun setComposing(text: CharSequence) {
         val c = ic ?: return
-        if (composing.isEmpty() && text.isNotEmpty()) compStart = cursor
         c.setComposingText(text, 1)
         cursor = compStart + text.length
         mark()
@@ -299,6 +401,7 @@ class KeyboardController(private val ime: ExpressiveIME) {
     private fun commit(text: CharSequence) {
         val c = ic ?: return
         val hadComposing = composing.isNotEmpty()
+        if (text.isNotEmpty()) deleting = false
         c.commitText(text, 1)
         cursor = if (hadComposing) compStart + text.length else cursor + text.length
         composing.clear(); composingText = ""
@@ -360,9 +463,10 @@ class KeyboardController(private val ime: ExpressiveIME) {
         }
     }
 
-    fun onKey(key: Key) {
+    /** [tap]: where the finger touched, for a letter key. */
+    fun onKey(key: Key, tap: Tap? = null) {
         when (key.type) {
-            KeyType.CHAR -> { onText(labelFor(key).let { if (key.isLetter) it else key.output }); if (inSymbols()) symbolTyped = true }
+            KeyType.CHAR -> { onText(labelFor(key).let { if (key.isLetter) it else key.output }, tap); if (inSymbols()) symbolTyped = true }
             KeyType.SPACE -> { onSpace(); leaveSymbolsIfTyped() }
             KeyType.ENTER -> { onEnter(); leaveSymbolsIfTyped() }
             KeyType.DELETE -> {}
@@ -487,7 +591,7 @@ class KeyboardController(private val ime: ExpressiveIME) {
         if (formatted.isEmpty()) return
         if (!voiceComposing) {
             if (composing.isNotEmpty()) finishComposingQuietly()
-            compStart = cursor // the composing region for this utterance starts here
+            startWord() // the composing region for this utterance starts here
         }
         composing.setLength(0); composing.append(formatted)
         setComposing(composing)
@@ -507,6 +611,7 @@ class KeyboardController(private val ime: ExpressiveIME) {
             commit(formatted)
         }
         conn.endBatchEdit()
+        wordFinished()
         voiceComposing = false
         lastVoicePartial = ""
         voicePartialText = ""
@@ -544,6 +649,7 @@ class KeyboardController(private val ime: ExpressiveIME) {
 
     private fun finishComposingQuietly() {
         if (composing.isNotEmpty()) {
+            leaveWord()
             ic?.finishComposingText()
             composing.clear(); composingText = ""
             composingFromGesture = false
@@ -615,7 +721,7 @@ class KeyboardController(private val ime: ExpressiveIME) {
     private fun isWordChar(ch: Char): Boolean =
         ch.isLetter() || (composing.isNotEmpty() && (ch == '\'' || ch == '’' || ch.isDigit() || ch == '-' && false))
 
-    fun onText(text: String) {
+    fun onText(text: String, tap: Tap? = null) {
         if (searchingEmoji) { if (text.isNotEmpty()) searchType(text); return }
         val conn = ic ?: return
         lastCorrection = null
@@ -626,6 +732,7 @@ class KeyboardController(private val ime: ExpressiveIME) {
             updateShift()
             return
         }
+        beforeInsert()
         if (text.length == 1 && isWordChar(text[0])) {
             if (composingFromGesture) {
                 conn.beginBatchEdit()
@@ -633,9 +740,14 @@ class KeyboardController(private val ime: ExpressiveIME) {
                 commit(" ")
                 conn.endBatchEdit()
             }
+            if (composing.isEmpty()) { startWord(); composingTaps.clear() }
+            while (composingTaps.size < composing.length) composingTaps += null
+            composingTaps += tap
+            composingTouched = true
             composing.append(if (text == "’") "'" else text)
             composingText = composing.toString()
             setComposing(composing)
+            if (corrections.isOpen) corrections.update(window())
             lastAutoSpace = false
             oneShotUsed()
             refreshSuggestions()
@@ -662,6 +774,7 @@ class KeyboardController(private val ime: ExpressiveIME) {
         lastAutoSpace = false
         if (swapped && spaceAfter) { commit(" "); lastAutoSpace = true }
         conn.endBatchEdit()
+        wordFinished()
         lastCorrection = correction
         oneShotUsed()
         updateShift()
@@ -678,12 +791,13 @@ class KeyboardController(private val ime: ExpressiveIME) {
         val (prev, start) = cx
         if (autocorrect && autocorrectAllowed && Prefs.autocorrect.value && !composingFromGesture && suppressAutocorrectFor != typed) {
             val res = lastResult?.takeIf { it.typed == typed } ?: Dictionary.suggest(typed, cx)
-            res.autoCorrect?.let { final = it }
+            res.autoCorrect?.takeIf { !corrections.justRemoved(typed, it) }?.let { final = it }
         }
         if (suppressAutocorrectFor == typed) {
             if (Prefs.learnWords.value) UserDictionary.learnWord(typed, 2)
-            suppressAutocorrectFor = null
         }
+        suppressAutocorrectFor = null // only ever about the word that was just undone
+        rememberWord(final)
         commit(final)
         composingFromGesture = false
         learn(prev, start, final, typed)
@@ -701,6 +815,7 @@ class KeyboardController(private val ime: ExpressiveIME) {
         if (searchingEmoji) { if (emojiQuery.isNotEmpty() && !emojiQuery.endsWith(" ")) searchType(" "); return }
         val conn = ic ?: return
         val now = System.currentTimeMillis()
+        beforeInsert()
         conn.beginBatchEdit()
         var correction: Correction? = null
         if (composing.isNotEmpty()) {
@@ -721,6 +836,7 @@ class KeyboardController(private val ime: ExpressiveIME) {
             }
         }
         conn.endBatchEdit()
+        wordFinished()
         lastCorrection = correction
         lastAutoSpace = false
         lastSpaceTime = now
@@ -735,6 +851,8 @@ class KeyboardController(private val ime: ExpressiveIME) {
         if (composing.isNotEmpty()) {
             conn.beginBatchEdit(); commitWord(autocorrect = true); conn.endBatchEdit()
         }
+        wordFinished() // before the action: a sent message is gone
+        if (!enterIsNewline) endEpisode()
         lastCorrection = null
         lastAutoSpace = false
         if (!enterIsNewline) {
@@ -762,6 +880,7 @@ class KeyboardController(private val ime: ExpressiveIME) {
         }
         val conn = ic ?: return
         if (repeat) deleteRepeats++ else deleteRepeats = 0
+        beforeDelete()
         val lc = lastCorrection
         if (!repeat && lc != null) {
             lastCorrection = null
@@ -769,9 +888,13 @@ class KeyboardController(private val ime: ExpressiveIME) {
             if (textBefore(expect.length) == expect) {
                 conn.beginBatchEdit()
                 deleteBefore(expect.length)
+                startWord()
                 composing.append(lc.original); composingText = lc.original
                 setComposing(composing)
                 conn.endBatchEdit()
+                adoptWord(lc.original, lc.corrected)
+                composingTouched = true
+                corrections.update(window())
                 suppressAutocorrectFor = lc.original
                 refreshSuggestions()
                 return
@@ -783,13 +906,22 @@ class KeyboardController(private val ime: ExpressiveIME) {
             if (composingFromGesture) {
                 composing.clear(); composingText = ""
                 composingFromGesture = false
+                cursor = compStart
                 commit("")
             } else {
                 val cp = Character.codePointBefore(composing, composing.length)
                 composing.setLength(composing.length - Character.charCount(cp))
                 composingText = composing.toString()
-                if (composing.isEmpty()) commit("") else setComposing(composing)
+                while (composingTaps.size > composing.length) composingTaps.removeAt(composingTaps.size - 1)
+                composingTouched = true
+                if (composing.isEmpty()) {
+                    // the word is gone: the cursor is back where it started
+                    cursor = compStart
+                    suppressAutocorrectFor = null
+                    commit("")
+                } else setComposing(composing)
             }
+            corrections.update(window())
             updateShift()
             refreshSuggestions()
             return
@@ -798,7 +930,7 @@ class KeyboardController(private val ime: ExpressiveIME) {
             val before = textBefore(64)
             val m = Regex("([\\p{L}\\p{N}']+\\s*|[^\\p{L}\\p{N}]\\s*)$").find(before)
             val n = m?.value?.length ?: 1
-            if (n > 0 && before.isNotEmpty()) { deleteBefore(n); resync = true; updateShift(); refreshSuggestions(); return }
+            if (n > 0 && before.isNotEmpty()) { deleteBefore(n); corrections.update(window()); resync = true; updateShift(); refreshSuggestions(); return }
         }
         resync = true
         ime.sendDownUpKeyEvents(KeyEvent.KEYCODE_DEL)
@@ -814,6 +946,7 @@ class KeyboardController(private val ime: ExpressiveIME) {
         val conn = ic ?: return
         if (deleteSelAnchor < 0) {
             finishComposingQuietly()
+            beforeDelete()
             conn.finishComposingText() // make sure no editor-side composing region survives
             // read the real cursor position and the text before it ONCE, before anything is selected:
             // once a selection exists, getTextBeforeCursor() returns text before the selection start.
@@ -859,6 +992,7 @@ class KeyboardController(private val ime: ExpressiveIME) {
             conn.deleteSurroundingText(n, 0)
             conn.endBatchEdit()
         } else conn.setSelection(deleteSelAnchor, deleteSelAnchor)
+        if (corrections.isOpen) corrections.update(window())
         deleteSelAnchor = -1
         deleteSelWords = 0
         deleteSelText = ""
@@ -868,6 +1002,7 @@ class KeyboardController(private val ime: ExpressiveIME) {
     fun moveCursor(steps: Int) {
         if (steps == 0 || searchingEmoji) return
         finishComposingQuietly()
+        endEpisode()
         resync = true
         val code = if (steps > 0) KeyEvent.KEYCODE_DPAD_RIGHT else KeyEvent.KEYCODE_DPAD_LEFT
         repeat(kotlin.math.abs(steps)) { ime.sendDownUpKeyEvents(code) }
@@ -884,6 +1019,7 @@ class KeyboardController(private val ime: ExpressiveIME) {
         }
         val conn = ic ?: return
         lastCorrection = null
+        beforeInsert()
         conn.beginBatchEdit()
         if (composing.isNotEmpty()) {
             commitWord(autocorrect = false)
@@ -899,10 +1035,14 @@ class KeyboardController(private val ime: ExpressiveIME) {
             else -> w
         }
         val list = words.map { cased(it) }
+        startWord()
         composing.append(list[0]); composingText = list[0]
         setComposing(composing)
         conn.endBatchEdit()
         composingFromGesture = true
+        composingTaps.clear()
+        composingTouched = true
+        if (corrections.isOpen) corrections.update(window())
         gestureAlternatives = list
         lastAutoSpace = false
         oneShotUsed()
@@ -913,6 +1053,16 @@ class KeyboardController(private val ime: ExpressiveIME) {
         val conn = ic ?: return
         val item = original.copy(text = displayText(original))
         val (prev, start) = context(excludeComposing = true)
+        beforeInsert()
+        if (learning && item.type != StripType.EMOJI) {
+            val typed = composing.toString()
+            if (typed.isNotEmpty() && composingTouched) {
+                val auto = lastResult?.takeIf { it.typed == typed }?.autoCorrect
+                if (item.type != StripType.LITERAL) corrections.picked(liveRecord(), item.text)
+                else if (auto != null && Prefs.learnWords.value) { UserDictionary.rejectFix(typed, auto); UserDictionary.learnFix(typed, typed) }
+            }
+            corrections.remember(WordRecord(item.text, item.text, emptyList()))
+        }
         conn.beginBatchEdit()
         when (item.type) {
             StripType.EMOJI -> {
@@ -933,6 +1083,7 @@ class KeyboardController(private val ime: ExpressiveIME) {
         val addSpace = Prefs.autoSpace.value && field == FieldKind.TEXT && !item.text.endsWith(APOS)
         if (addSpace) { commit(" "); lastAutoSpace = true }
         conn.endBatchEdit()
+        wordFinished()
         composingFromGesture = false
         lastCorrection = null
         if (Prefs.learnWords.value && field == FieldKind.TEXT && item.type != StripType.EMOJI) {
@@ -1044,7 +1195,8 @@ class KeyboardController(private val ime: ExpressiveIME) {
 
     private fun arrange(res: SuggestResult): List<StripItem> {
         val typed = res.typed
-        val auto = if (suppressAutocorrectFor == typed || !autocorrectAllowed) null else res.autoCorrect
+        val auto = if (suppressAutocorrectFor == typed || !autocorrectAllowed) null
+            else res.autoCorrect?.takeIf { !corrections.justRemoved(typed, it) }
         val others = res.candidates.map { it.word }.filter { it != typed && it != auto }.distinct()
         val emoji = if (typed.length >= 2) EmojiData.search(typed, 1).firstOrNull() else null
         val center: StripItem
@@ -1262,6 +1414,8 @@ class KeyboardController(private val ime: ExpressiveIME) {
             before + after
         }
         if (current != original) return false
+        corrections.drop() // the AI rewrites this, not the user
+        deleting = false
         val oldCursor = cursor
         conn.beginBatchEdit()
         conn.finishComposingText()
@@ -1330,6 +1484,7 @@ class KeyboardController(private val ime: ExpressiveIME) {
 
     fun insertAiPanel() {
         val r = aiPanel.result ?: return
+        corrections.drop()
         paste(r)
         aiPanel = AiPanelState()
         panel = Panel.KEYS

@@ -158,7 +158,12 @@ object Dictionary {
     fun isValid(word: String): Boolean {
         if (!ready) return true
         val l = word.lowercase()
-        if (UserDictionary.count(l) >= 2) return true
+        return UserDictionary.count(l) >= 2 || isDictionaryWord(l)
+    }
+
+    /** A word of an active language's own dictionary (learned words don't count). */
+    fun isDictionaryWord(word: String): Boolean {
+        val l = word.lowercase()
         return models.any { m -> m.exact(l) != null || elisionSplit(m, l)?.let { m.exact(it.second) != null } == true }
     }
 
@@ -283,7 +288,19 @@ object Dictionary {
                 if (confident && (n >= 2 || best.dist <= 0.2f)) auto = best.word
             }
         }
-        return SuggestResult(typed, typedValid, sorted, auto)
+        // what the user themselves turns this typo into beats the model; real words are never replaced, only suggested
+        val fix = UserDictionary.fixFor(low)
+        val inDictionary = isDictionaryWord(low)
+        val meant = fix?.word?.takeIf { !it.equals(low, ignoreCase = true) && !UserDictionary.isBlocked(it.lowercase()) }
+            ?.let { applyCase(typed, it) }
+        if (!inDictionary && looksLikeWord(typed)) {
+            if (fix?.sure == true) auto = meant.takeIf { Prefs.autocorrect.value }
+            else if (auto != null && UserDictionary.isFixRejected(low, auto!!)) auto = null
+        }
+        val list = if (meant == null || (inDictionary && !fix.sure)) sorted
+            else (listOf(Suggestion(meant, (sorted.firstOrNull()?.score ?: 0f) + 1f, Suggestion.Kind.CORRECTION)) +
+                sorted.filter { !it.word.equals(meant, ignoreCase = true) }).take(max)
+        return SuggestResult(typed, typedValid && !(auto != null && auto == meant), list, auto)
     }
 
     /** Next-word predictions from bigram statistics of every active language and your own history. */

@@ -91,6 +91,8 @@ The strip above the keys shows three choices. When the keyboard is about to corr
 
 Corrections use a typo model that knows which keys are next to each other, plus the previous word for context. When you have nothing typed, the strip predicts the next word. The keyboard learns new words you use and word pairs you type often. All of this is stored only on your phone.
 
+It also learns from the words you correct. Fix a typo once and your version shows up in the strip; fix it the same way again and it becomes the autocorrection. If autocorrect picks the wrong word and you keep changing it, it uses yours instead, or leaves the word alone if that's what you want. Typos you go back and fix aren't kept as learned words. Real dictionary words are never replaced, and it all follows you if your habits change. Turn it off with **Learn new words**.
+
 ### Emoji
 
 Type a word and a matching emoji appears in the middle of the strip, the way you'd expect from a stock keyboard. About a hundred common words have a hand-picked emoji (`cry` → 😭, `lol` → 😂, `dead` → 💀). Others are found by emoji name, including inflections (`laugh` → `laughing`). Tapping the emoji replaces the word.
@@ -134,11 +136,11 @@ You can also import any `.litertlm` model file.
 
 The keyboard reshapes itself around your typing. Turn it on under **AI writing → Experimental**.
 
-- **It learns from your fixes.** When you delete a letter and retype a neighbouring one (`thw` → `the`, or `qnd` → delete three → `and`), the keyboard notes where your finger landed when you meant that letter.
-- **Only real fixes count.** A fix is learned only when you finish the word, the word is in the dictionary and the version with the wrong letter isn't. Rewriting a word because you changed your mind teaches it nothing.
+- **It learns from your fixes, whenever you make them.** When a wrong letter becomes the right one (`thw` → `the`), the keyboard notes where your finger landed when you meant that letter. It counts whether you fix it straight away, delete the whole phrase and type it again, tap back into an earlier word, type over a selection, pick the right word from the strip, or edit a message you already sent.
+- **Only real fixes count.** A fix is learned only when the finished word is in the dictionary and the version with the wrong letter isn't. Rewriting a word because you changed your mind teaches it nothing.
 - **Keys resize, they never overlap.** The border between two neighbouring letters moves toward where you really press, so one key grows and its neighbour shrinks (never below 60% of its width). If you keep missing up or down, the border between two letter rows moves the same way (up to 30% of a row). Every row stays edge to edge, and a tap always goes to the key you see under your finger.
 - **Slow and bounded.** Each fix moves things a little, so the layout stays familiar and one stray tap changes almost nothing.
-- **Private and resettable.** It's learned on your phone, kept separately for each layout (QWERTY, AZERTY...), and can be reset from the same page. It works without an AI model and on 32-bit phones.
+- **Private and resettable.** It's learned on your phone (recent words are kept in memory only, never saved, and private fields are skipped), kept separately for each layout (QWERTY, AZERTY...), and can be reset from the same page. It works without an AI model and on 32-bit phones.
 
 AI writing needs a 64-bit phone, because LiteRT-LM has no 32-bit build. Everything else works on 32-bit phones too.
 
@@ -208,7 +210,8 @@ Without it, release builds are signed with the debug key. They install fine, but
 ```text
 app/src/main/java/com/vis/expressivekeyboard/
   keyboard/   input method service, key handling, suggestions strip logic, layouts
-  engine/     dictionaries, multi-language model, gesture decoder, emoji search, learned words
+  engine/     dictionaries, multi-language model, gesture decoder, emoji search, learned words,
+              correction tracking
   ai/         LiteRT-LM engine, prompts, model downloads, output checks
   voice/      sherpa-onnx recognizer, VAD, spoken punctuation
   data/       settings, clipboard, recent images, adaptive key layout

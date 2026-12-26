@@ -1,6 +1,9 @@
 package com.vis.expressivekeyboard.ui
 
 import com.vis.expressivekeyboard.data.AdaptiveKeys
+import com.vis.expressivekeyboard.engine.KeyBox
+import com.vis.expressivekeyboard.engine.KeyGeometry
+import com.vis.expressivekeyboard.engine.Tap
 
 import android.content.res.Configuration
 import android.view.View
@@ -531,8 +534,8 @@ private const val SHIFT_LOCK_HOLD_MS = 1200L
 
 class TouchHandler(private val controller: KeyboardController, private val scope: CoroutineScope) {
     var rects: List<KeyRect> = emptyList()
-    /** Unadjusted rects: learning is measured against the original key positions. */
-    var baseRects: List<KeyRect> = emptyList()
+    /** The unadjusted letter keys: learning is measured against the original positions. Null outside the letters. */
+    var geometry: KeyGeometry? = null
     var pressed: List<MutableState<Boolean>> = emptyList()
     var rowH = 0f
     var vPad = 0f
@@ -643,8 +646,7 @@ class TouchHandler(private val controller: KeyboardController, private val scope
                 val k = o.key
                 if (k != null && k.key.type != KeyType.DELETE && k.key.type != KeyType.SHIFT) {
                     o.longJob?.cancel()
-                    recordTap(o, k)
-                    controller.onKey(k.key)
+                    controller.onKey(k.key, tapOf(o, k))
                     o.consumed = true
                     press(k, false)
                 }
@@ -664,7 +666,6 @@ class TouchHandler(private val controller: KeyboardController, private val scope
                     delay(380)
                     t.repeated = true
                     controller.onDelete(false)
-                    AdaptiveKeys.onBreak()
                     delay(120)
                     var n = 0
                     while (true) {
@@ -786,7 +787,6 @@ class TouchHandler(private val controller: KeyboardController, private val scope
             return
         }
         if (t.swiping) {
-            AdaptiveKeys.onBreak()
             t.path += p
             val centers = rects.filter { it.key.isLetter }.associate { it.key.label[0] to it.center }
             val path = ArrayList(t.path)
@@ -801,25 +801,21 @@ class TouchHandler(private val controller: KeyboardController, private val scope
         }
         if (t.consumed) return
         if (t.spaceDrag) return
-        if (t.deleteDrag) { AdaptiveKeys.onBreak(); controller.deleteSwipeEnd(t.deleteWords > 0); return }
+        if (t.deleteDrag) { controller.deleteSwipeEnd(t.deleteWords > 0); return }
         val key = k?.key ?: return
         if (key.type == KeyType.DELETE) {
-            if (!t.repeated && t.start.x - p.x < unitW * 0.9f) { controller.onDelete(false); AdaptiveKeys.onDeleteChar() }
+            if (!t.repeated && t.start.x - p.x < unitW * 0.9f) controller.onDelete(false)
             return
         }
         if (key.type == KeyType.SHIFT) return
-        recordTap(t, k)
-        controller.onKey(key)
+        controller.onKey(key, tapOf(t, k))
     }
 
-    private fun recordTap(t: Tracker, k: KeyRect) {
-        if (!AdaptiveKeys.enabled()) return
-        if (k.key.isLetter && controller.mode == Mode.ALPHA && controller.keyField == FieldKind.TEXT) {
-            val b = baseRects.getOrNull(k.index)?.takeIf { it.key == k.key } ?: k
-            AdaptiveKeys.onLetter(
-                AdaptiveKeys.Tap(k.key.label, b.row, b.center.x, b.center.y, t.start.x, t.start.y, b.width, b.height, System.currentTimeMillis()),
-            )
-        } else AdaptiveKeys.onBreak(commit = k.key.type == KeyType.SPACE || k.key.type == KeyType.ENTER || (k.key.type == KeyType.CHAR && !k.key.label.any { it.isLetterOrDigit() }))
+    /** Where the finger touched for a plain letter tap. Null if it slid to the key: then the touch says nothing. */
+    private fun tapOf(t: Tracker, k: KeyRect): Tap? {
+        val g = geometry ?: return null
+        if (!k.key.isLetter || t.fromShift || hit(t.start)?.index != k.index) return null
+        return Tap(k.key.label.lowercase()[0], t.start.x, t.start.y, g)
     }
 
     fun cancelAll() {
@@ -851,7 +847,13 @@ fun KeysArea(controller: KeyboardController, rowH: Dp) {
         val adaptVer = AdaptiveKeys.version.intValue
         val (baseRects, unit) = remember(rows, wPx, rowPx) { computeRects(rows, wPx, rowPx, hPad, vPad) }
         val rects = remember(baseRects, adaptive, adaptVer) { if (adaptive) adaptRects(baseRects) else baseRects }
-        handler.baseRects = baseRects
+        handler.geometry = remember(baseRects, controller.mode, Prefs.layout.value) {
+            if (controller.mode != Mode.ALPHA) null
+            else KeyGeometry(
+                Prefs.layout.value.toString(),
+                baseRects.filter { it.key.isLetter }.associate { it.key.label.lowercase()[0] to KeyBox(it.center.x, it.center.y, it.width, it.height) },
+            )
+        }
         val pressed = remember(rects) { List(rects.size) { mutableStateOf(false) } }
         handler.rects = rects
         handler.pressed = pressed

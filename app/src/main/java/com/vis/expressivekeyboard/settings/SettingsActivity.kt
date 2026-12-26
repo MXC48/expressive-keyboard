@@ -674,7 +674,7 @@ internal fun CorrectionPage() {
     }
     SectionTitle("Personal dictionary")
     Group {
-        item { SwitchRow("Learn new words", "Words you use get added automatically", Prefs.learnWords) }
+        item { SwitchRow("Learn new words", "Words you use get added automatically, and typos you keep fixing get autocorrected your way", Prefs.learnWords) }
         item {
             Row(Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
@@ -744,7 +744,7 @@ internal fun AdaptiveKeysGroup() {
         item {
             SwitchRow(
                 "Adaptive key layout",
-                "Learns where you miss keys (when you delete a letter and retype a neighbour) and slowly moves each key's " +
+                "Learns where you miss keys from the typos you fix, right away or later, and slowly moves each key's " +
                     "target to where your finger really lands. Stays on this device.",
                 Prefs.adaptiveKeys,
             )

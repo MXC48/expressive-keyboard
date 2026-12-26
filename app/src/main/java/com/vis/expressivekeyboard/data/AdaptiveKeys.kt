@@ -3,13 +3,16 @@ package com.vis.expressivekeyboard.data
 import android.content.Context
 import android.content.SharedPreferences
 import androidx.compose.runtime.mutableIntStateOf
+import com.vis.expressivekeyboard.engine.Dictionary
+import com.vis.expressivekeyboard.engine.Tap
+import kotlin.math.abs
 
 /**
  * Experimental adaptive layout: learns where the user's finger really lands when they mean a letter.
  *
- * Every letter tap is remembered with where the finger touched. When the user deletes letters and retypes
- * different neighbouring ones (fixing a typo), the deleted tap's touch point is a sample of where they aim
- * for the *retyped* letter. Each letter keeps a slowly moving offset (in fractions of the key size) toward
+ * Every letter tap is remembered with where the finger touched. When the user corrects a typo, right away or
+ * later (see [com.vis.expressivekeyboard.engine.CorrectionTracker]), the wrong letter's touch point is a sample
+ * of where they aim for the *right* letter. Each letter keeps a slowly moving offset (in fractions of the key size) toward
  * those samples; hit-testing and the drawn key caps both follow it, so the layout drifts to fit the user.
  */
 object AdaptiveKeys {
@@ -17,7 +20,6 @@ object AdaptiveKeys {
     const val MAX_DX = 0.35f
     const val MAX_DY = 0.25f
     private const val RATE = 0.12f
-    private const val PAIR_WINDOW_MS = 8000L
 
     class Offset(var dx: Float, var dy: Float, var n: Int)
 
@@ -50,7 +52,6 @@ object AdaptiveKeys {
     fun reset() {
         offsets.clear()
         if (::sp.isInitialized) sp.edit().clear().apply()
-        typed.clear(); deleted.clear(); pending.clear()
         version.intValue++
     }
 
@@ -135,69 +136,25 @@ object AdaptiveKeys {
         for (k in 0 until cnt) { lefts[a + k] = bounds[k]; widths[a + k] = bounds[k + 1] - bounds[k] }
     }
 
-    // ------------------------------------------------------------------ correction tracking
+    // ------------------------------------------------------------------ learning
 
-    /** A letter tap: which key it hit, where the finger was (relative to that key's base centre, in key units). */
-    class Tap(val label: String, val row: Int, val baseX: Float, val baseY: Float, val touchX: Float, val touchY: Float, val w: Float, val h: Float, val time: Long)
-
-    private val typed = ArrayDeque<Tap>()
-    private val deleted = ArrayDeque<Tap>()
-
-    /** A suspected fix inside the current word, confirmed only when the word is finished. */
-    private class Pending(val pos: Int, val label: String, val wrong: String, val sx: Float, val sy: Float)
-    private val pending = ArrayList<Pending>()
-
-    fun onLetter(tap: Tap) {
+    /** The user corrected a letter: [tap] was meant for the key [intended] (see CorrectionTracker). */
+    fun learn(tap: Tap, intended: Char) {
         if (!enabled()) return
-        val d = deleted.removeLastOrNull()
-        if (d != null && tap.time - d.time < PAIR_WINDOW_MS && d.label != tap.label && isNeighbour(d, tap)) {
-            pending += Pending(typed.size, tap.label.lowercase(), d.label.lowercase(), (d.touchX - tap.baseX) / tap.w, (d.touchY - tap.baseY) / tap.h)
-        }
-        typed.addLast(tap)
-    }
-
-    /** One character deleted with backspace. */
-    fun onDeleteChar() {
-        if (!enabled()) return
-        typed.removeLastOrNull()?.let { deleted.addLast(it) }
-        pending.removeAll { it.pos >= typed.size }
-        while (deleted.size > 48) deleted.removeFirst()
-    }
-
-    /**
-     * The word ended. With [commit] (space, enter, punctuation) each suspected fix is learned only if it really
-     * fixed the word: the final word is a known word and the version with the mistaken letter is not.
-     */
-    fun onBreak(commit: Boolean = false) {
-        if (commit && pending.isNotEmpty() && typed.size in 2..40) {
-            val word = typed.joinToString("") { it.label.lowercase() }
-            val dict = com.vis.expressivekeyboard.engine.Dictionary
-            if (dict.isValid(word)) {
-                for (p in pending) {
-                    if (p.pos >= word.length || word[p.pos].toString() != p.label) continue
-                    val wrongWord = word.substring(0, p.pos) + p.wrong + word.substring(p.pos + 1)
-                    if (!dict.isValid(wrongWord)) learn(p.label, p.sx, p.sy)
-                }
-            }
-        }
-        typed.clear(); deleted.clear(); pending.clear()
-    }
-
-    private fun isNeighbour(a: Tap, b: Tap): Boolean {
-        val dx = (a.touchX - b.baseX) / b.w
-        val dy = (a.touchY - b.baseY) / b.h
-        // the mistaken touch must have landed close to the intended key: within ~1.6 keys sideways, one row up/down
-        return kotlin.math.abs(dx) < 1.6f && kotlin.math.abs(dy) < 1.4f
-    }
-
-    private fun learn(label: String, sx: Float, sy: Float) {
+        val label = if (intended in tap.geometry.keys) intended else Dictionary.baseChar(intended)
+        val key = tap.geometry.keys[label] ?: return
+        val sx = (tap.x - key.cx) / key.w
+        val sy = (tap.y - key.cy) / key.h
+        // a slip lands close to the key it was meant for; anything further away was a different letter on purpose
+        if (abs(sx) >= 1.6f || abs(sy) >= 1.4f) return
         // a single wild sample only nudges; the clamp keeps the layout recognisable
-        val o = offsets.getOrPut(id(label)) { Offset(0f, 0f, 0) }
+        val id = "${tap.geometry.layout}:$label"
+        val o = offsets.getOrPut(id) { Offset(0f, 0f, 0) }
         val rate = RATE / (1f + o.n * 0.02f).coerceAtMost(2f)
         o.dx = (o.dx + (sx.coerceIn(-1f, 1f) * 0.6f - o.dx) * rate).coerceIn(-MAX_DX, MAX_DX)
         o.dy = (o.dy + (sy.coerceIn(-1f, 1f) * 0.6f - o.dy) * rate).coerceIn(-MAX_DY, MAX_DY)
         o.n++
-        sp.edit().putString(id(label), "${o.dx},${o.dy},${o.n}").apply()
+        sp.edit().putString(id, "${o.dx},${o.dy},${o.n}").apply()
         version.intValue++
     }
 }
